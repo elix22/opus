@@ -290,6 +290,11 @@ endif()
 add_library(opus ${opus_headers} ${opus_sources} ${opus_sources_float} ${Opus_PUBLIC_HEADER})
 add_library(Opus::opus ALIAS opus)
 
+# Sokol.NET: the C# bindings' helpers (fixed-signature ctl wrappers, see sokol/README.md), only if the file exists
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sokol/opus_csharp_extension.c")
+  target_sources(opus PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/sokol/opus_csharp_extension.c")
+endif()
+
 get_library_version(OPUS_LIBRARY_VERSION OPUS_LIBRARY_VERSION_MAJOR)
 message(DEBUG "Opus library version: ${OPUS_LIBRARY_VERSION}")
 

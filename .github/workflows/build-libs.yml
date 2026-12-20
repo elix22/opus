@@ -1,0 +1,206 @@
+name: Build Opus Libraries (Sokol.NET)
+
+# The sokol-dev branch only: main stays a mirror of upstream (github.com/xiph/opus).
+on:
+  push:
+    branches: [ sokol-dev ]
+    paths:
+      - 'celt/**'
+      - 'silk/**'
+      - 'src/**'
+      - 'include/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'scripts/**'
+      - 'sokol/**'
+      - 'bindings/**'
+      - '.github/workflows/build-libs.yml'
+  pull_request:
+    branches: [ sokol-dev ]
+  workflow_dispatch:
+
+# One run at a time on a branch: a source push while libraries are being committed would make that push fail.
+concurrency:
+  group: build-libs-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # the last job commits libs/ back to sokol-dev
+
+jobs:
+  # ── the C# bindings: up to date, nothing untranslated ───────────────────────────────────────────────────────────
+  bindings:
+    name: Bindings up to date
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+    - name: Regenerate the bindings; the committed ones must be identical
+      run: |
+        sudo apt-get install -y clang > /dev/null
+        ./scripts/generate-bindings.sh
+        git diff --exit-code -- bindings/ sokol/opus_csharp_internal_wrappers.h || { echo "::error::run scripts/generate-bindings.sh and commit the result"; exit 1; }
+
+  # ── the libraries; each desktop one is also driven from C# through the bindings (sokol/checks/roundtrip.sh) ─────
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+      with: { fetch-depth: 0 }   # Opus's CMake takes its version from the tags
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '10.0.x'
+    - uses: ilammy/msvc-dev-cmd@v1
+    - name: Build
+      shell: pwsh
+      run: .\scripts\build-opus-windows.ps1
+    - name: Every C# entry point exported
+      run: python sokol/checks/exportcheck.py libs/windows/x64/release/opus.dll
+    - name: Round trip through the bindings
+      shell: bash
+      run: bash sokol/checks/roundtrip.sh libs/windows/x64/release
+    - uses: actions/upload-artifact@v4
+      with:
+        name: windows-x64
+        path: libs/windows/**/*
+        retention-days: 30
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        arch: [ arm64, x86_64 ]
+    steps:
+    - uses: actions/checkout@v4
+      with: { fetch-depth: 0 }
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '10.0.x'
+    - name: Build
+      run: ./scripts/build-opus-macos.sh ${{ matrix.arch }}
+    - name: Every C# entry point exported
+      run: |
+        D=libs/macos/$([ "${{ matrix.arch }}" = x86_64 ] && echo X64 || echo arm64)/release
+        python3 sokol/checks/exportcheck.py $D/libopus.dylib
+    - name: Round trip through the bindings (arm64 runner)
+      if: matrix.arch == 'arm64'
+      run: bash sokol/checks/roundtrip.sh libs/macos/arm64/release
+    - uses: actions/upload-artifact@v4
+      with:
+        name: macos-${{ matrix.arch }}
+        path: libs/macos/**/*
+        retention-days: 30
+
+  build-linux:
+    name: Build Linux (X64)
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v4
+      with: { fetch-depth: 0 }
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '10.0.x'
+    - name: Build
+      run: ./scripts/build-opus-linux.sh
+    - name: Every C# entry point exported
+      run: python3 sokol/checks/exportcheck.py libs/linux/X64/release/libopus.so
+    - name: Round trip through the bindings
+      run: bash sokol/checks/roundtrip.sh libs/linux/X64/release
+    - uses: actions/upload-artifact@v4
+      with:
+        name: linux-X64
+        path: libs/linux/**/*
+        retention-days: 30
+
+  build-android:
+    name: Build Android (arm64-v8a, armeabi-v7a, x86_64)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with: { fetch-depth: 0 }
+    - uses: android-actions/setup-android@v3
+      with:
+        packages: ''
+    - name: Install the NDK
+      run: |
+        sdkmanager --install "ndk;27.2.12479018"
+        echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> $GITHUB_ENV
+    - name: Build
+      run: ./scripts/build-opus-android-all.sh
+    - name: 16 KB aligned (every ABI), unversioned soname, every C# entry point exported
+      run: |
+        BIN="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        for abi in arm64-v8a armeabi-v7a x86_64; do
+          so=libs/android/$abi/release/libopus.so
+          for align in $("$BIN/llvm-readelf" -l "$so" | awk '/LOAD/ {print $NF}'); do
+            [ "$align" = "0x4000" ] || { echo "::error::$so has a LOAD segment aligned $align, not 16 KB"; exit 1; }
+          done
+          "$BIN/llvm-readelf" -d "$so" | grep -q 'SONAME.*\[libopus.so\]' || { echo "::error::$so soname is not libopus.so"; exit 1; }
+          NM="$BIN/llvm-nm" python3 sokol/checks/exportcheck.py "$so"
+        done
+    - uses: actions/upload-artifact@v4
+      with:
+        name: android-all
+        path: libs/android/**/*
+        retention-days: 30
+
+  build-ios:
+    name: Build iOS (arm64)
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+      with: { fetch-depth: 0 }
+    - name: Build
+      run: ./scripts/build-opus-ios.sh
+    - name: Every C# entry point exported
+      run: python3 sokol/checks/exportcheck.py libs/ios/release/opus.framework/opus
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ios-arm64
+        path: libs/ios/**/*
+        retention-days: 30
+
+  build-web:
+    name: Build web (wasm32, static)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with: { fetch-depth: 0 }
+    - uses: mymindstorm/setup-emsdk@v14
+      with:
+        version: '3.1.56'
+    - name: Build
+      run: ./scripts/build-opus-web.sh
+    - name: Every C# entry point in the archive
+      run: NM=emnm python3 sokol/checks/exportcheck.py libs/emscripten/x86/release/opus.a
+    - uses: actions/upload-artifact@v4
+      with:
+        name: emscripten-x86
+        path: libs/emscripten/**/*
+        retention-days: 30
+
+  # ── commit the libraries to sokol-dev, only when every check passed ─────────────────────────────────────────────
+  commit-libs:
+    name: Commit libs/ to sokol-dev
+    needs: [ bindings, build-windows, build-macos, build-linux, build-android, build-ios, build-web ]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/sokol-dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        path: artifacts
+    - name: Assemble and commit
+      run: |
+        rm -rf libs && mkdir -p libs
+        for a in windows-x64:windows macos-arm64:macos macos-x86_64:macos linux-X64:linux emscripten-x86:emscripten android-all:android ios-arm64:ios; do
+          src=artifacts/${a%%:*}; dst=libs/${a##*:}; mkdir -p "$dst"; [ -d "$src" ] && cp -R "$src"/. "$dst"/
+        done
+        find libs -type f | sort
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add -f libs/
+        git commit -m "Auto-update opus libraries [skip ci]" -m "Built from ${{ github.sha }}: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || { echo "no change"; exit 0; }
+        git pull --rebase origin sokol-dev
+        git push origin sokol-dev
